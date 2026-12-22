@@ -33,7 +33,7 @@
 	url = https://github.com/webmproject/libvpx
 [submodule "src/sdl2"]
 	path = src/sdl2
-	url = https://github.com/supertuxkart/SDL
+	url = https://github.com/Benau/SDL
 [submodule "src/openal"]
 	path = src/openal
 	url = https://github.com/kcat/openal-soft
@@ -57,7 +57,7 @@
 	url = https://github.com/google/shaderc
 [submodule "src/libadrenotools"]
 	path = src/libadrenotools
-	url = https://github.com/bylaws/libadrenotools
+	url = https://github.com/hrydgard/libadrenotools
 [submodule "src/mesa"]
 	path = src/mesa
-	url = https://gitlab.freedesktop.org/mesa/mesa.git
+	url = https://github.com/benau/mesa
