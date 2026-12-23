@@ -366,11 +366,8 @@ jobs:
   packaging:
     name: Packaging dependencies
     needs: build
-    runs-on: macos-15
+    runs-on: xcode-27
     steps:
-      - uses: maxim-lobanov/setup-xcode@v1.5.1
-        with:
-          xcode-version: latest-stable
       - name: Configure packaging name for git master branch
         if: ${{ github.ref == 'refs/heads/master' }}
         run: |
@@ -432,14 +429,13 @@ jobs:
           # Only single arch for iphoneos and appletvos
           mv dependencies-iphoneos-arm64 dependencies-iphoneos
           mv dependencies-appletvos-arm64 dependencies-appletvos
-      - name: Install Metal Toolchain
-        run: |
-          sudo xcodebuild -downloadComponent MetalToolchain
       - name: Build SDL2
         run: |
           tar xf build/sdl.tar.xz
           cd src/sdl2/Xcode/SDL
-          sed -i '' 's/MACOSX_DEPLOYMENT_TARGET = 10.11;/MACOSX_DEPLOYMENT_TARGET = 10.13;/g' SDL.xcodeproj/project.pbxproj
+          sed -i '' 's/MACOSX_DEPLOYMENT_TARGET = 10.11;/MACOSX_DEPLOYMENT_TARGET = 12.0;/g' SDL.xcodeproj/project.pbxproj
+          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = 9.0;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' SDL.xcodeproj/project.pbxproj
+          sed -i '' 's/TVOS_DEPLOYMENT_TARGET = 9.0;/TVOS_DEPLOYMENT_TARGET = 15.0;/g' SDL.xcodeproj/project.pbxproj
           xcodebuild -project SDL.xcodeproj -target "Shared Library" -configuration Release -sdk macosx CONFIGURATION_BUILD_DIR=./build-macosx
           cp -a build-macosx/libSDL2.dylib ../../../../dependencies-macosx/lib
           cp -rp ../../include ../../../../dependencies-macosx/include/SDL2
