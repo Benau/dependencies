@@ -61,3 +61,6 @@
 [submodule "src/mesa"]
 	path = src/mesa
 	url = https://github.com/benau/mesa
+[submodule "src/moltenvk"]
+	path = src/moltenvk
+	url = https://github.com/dttdrv/MoltenVK
