@@ -1,0 +1,312 @@
+#!/bin/sh
+# Cross toolchain for Apple platforms, running on x86_64 Linux.
+#
+# The image contains: Apple's SDKs (taken from Xcode), the host Swift
+# toolchain, the cctools (ld64 etc.) built by tpoechtrager's cctools-port,
+# and the glibc they were built against. Everything is extracted once to a
+# cache directory (next to this file, or CCTOOLS_CACHE) and run from there.
+#
+# Targets: arm64-iphoneos, arm64-iphonesimulator, x86_64-iphonesimulator,
+#          arm64-appletvos, arm64-appletvsimulator, x86_64-appletvsimulator,
+#          arm64-macosx, x86_64-macosx
+#
+# Usage (the first form also works through a symlink named like the command,
+# which is what bin/ in the cctools tar holds):
+#   cctools-<version>-x86_64.AppImage <target>-clang [flags]   C/C++ compiler
+#   cctools-<version>-x86_64.AppImage <target>-clang++ [flags]
+#   cctools-<version>-x86_64.AppImage <target>-swiftc [flags]  Swift compiler
+#   cctools-<version>-x86_64.AppImage <target>-swift [flags]
+#   cctools-<version>-x86_64.AppImage clang|clang++|swiftc|swift <target> [flags]
+#   cctools-<version>-x86_64.AppImage <tool> [args]     cctools tool (ld, ...)
+#   cctools-<version>-x86_64.AppImage tool <tool> [args]
+#   cctools-<version>-x86_64.AppImage links <dir>       make <dir> a prefix
+#   cctools-<version>-x86_64.AppImage targets | extract | env | help
+#
+# Environment:
+#   CCTOOLS_CACHE  where to extract the image (default: .cctools-cache next
+#                  to this file).  It has to stay the same between runs: the
+#                  symlinks in the prefix are written with that path.
+#
+# The SDKs, the Swift standard library and the darwin runtime libraries are
+# also visible in the prefix as sdk/, swift/ and darwin/ (symlinks into the
+# cache), which is where the CMake toolchain files and other build systems
+# look for CCTOOLS_PREFIX/sdk/<Name>.sdk and CCTOOLS_PREFIX/darwin.
+set -e
+
+CCTOOLS_IMAGE_VERSION=@VERSION@
+IOS_MIN=@IOS_MIN@
+TVOS_MIN=@TVOS_MIN@
+MACOS_MIN=@MACOS_MIN@
+LINKER_VERSION=@LINKER_VERSION@
+targets='arm64-iphoneos arm64-iphonesimulator x86_64-iphonesimulator
+         arm64-appletvos arm64-appletvsimulator x86_64-appletvsimulator
+         arm64-macosx x86_64-macosx'
+
+die() {
+    echo "cctools: $*" >&2
+    exit 1
+}
+
+usage() {
+    sed -n 's/^# \{0,1\}//p' "$0" | sed -n '/^Cross toolchain/,/^# Environment/p' | grep -v '^$'
+    exit 2
+}
+
+[ "$(uname -m)" = "x86_64" ] || die "this image only runs on x86_64 Linux"
+
+# ---------------------------------------------------------------- locations
+# The AppImage runtime puts the path it was called with in ARGV0 (a symlink
+# name is kept) and the real image path in APPIMAGE.
+self=$(readlink -f "${APPIMAGE:-$0}") || die "cannot resolve my own path"
+dir=$(dirname "$self")
+ima=${self##*/}
+name=${ARGV0:-$0}
+name=${name##*/}
+cache=${CCTOOLS_CACHE:-$dir/.cctools-cache}
+case $cache in
+    /*) ;;
+    *) cache=$PWD/$cache;;
+esac
+cache=${cache%/}
+ldso=$cache/glibc/ld-linux-x86-64.so.2
+libpath=$cache/glibc:$cache/swift/usr/lib/swift/linux:$cache/swift/usr/lib/swift/host:$cache/swift/usr/lib/swift/host/compiler:$cache/cctools/lib
+
+# ---------------------------------------------------------------- extraction
+# The stamp changes whenever the image file changes (size and mtime), which
+# is cheaper than hashing 800 MB and good enough: a rebuilt image has a
+# different size or mtime.
+stamp=$(stat -c '%s:%Y' "$self" 2>/dev/null) || die "cannot stat $self"
+stamp=$stamp:$CCTOOLS_IMAGE_VERSION
+
+ready() {
+    [ -f "$cache/.stamp" ] && [ "$(cat "$cache/.stamp")" = "$stamp" ]
+}
+
+# Rewrite the ELF interpreter and rpath of every executable and shared
+# library in the payload so that it runs with the bundled glibc, wherever
+# the cache is.  A bundled patchelf does the writing; without this the
+# binaries would need the host's glibc at /lib64 (so they would not run on
+# musl systems), and running them through the loader as a wrapper is no
+# option because compilers re-execute themselves through /proc/self/exe
+# (which would then point at ld.so instead of the compiler).
+# $1 = root of the freshly extracted payload.
+patch_elfs() {
+    P_LD=$1/glibc/ld-linux-x86-64.so.2
+    P_ROOT=$1
+    P_PATCHELF=$1/tools/patchelf
+    P_GLIBC=$1/glibc
+    P_LDSO=$ldso
+    P_LIBPATH=$libpath
+    export P_LD P_ROOT P_PATCHELF P_GLIBC P_LDSO P_LIBPATH
+    find "$1" -type f \( -perm -u+x -o -name '*.so*' \) -print0 |
+    xargs -0 -r -n 1 -P 4 sh -c '
+        f=$1
+        case $f in "$P_ROOT/glibc/"*|"$P_ROOT/tools/"*) exit 0;; esac
+        [ "$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d " \n")" = 7f454c46 ] || exit 0
+        # a dynamic executable has an interpreter program header
+        if "$P_LD" --library-path "$P_GLIBC" "$P_PATCHELF" \
+                --print-interpreter "$f" >/dev/null 2>&1; then
+            "$P_LD" --library-path "$P_GLIBC" "$P_PATCHELF" \
+                --set-interpreter "$P_LDSO" --set-rpath "$P_LIBPATH" "$f" || exit 1
+        else
+            case ${f##*/} in
+                *.so|*.so.*)
+                    "$P_LD" --library-path "$P_GLIBC" "$P_PATCHELF" \
+                        --set-rpath "$P_LIBPATH" "$f" || exit 1;;
+            esac
+        fi
+    ' _
+}
+
+extract() {
+    echo "cctools: extracting to $cache (only the first time)" >&2
+    new=$cache.new.$$
+    rm -rf "$new"
+    mkdir -p "$new"
+    ( cd "$new" && "$self" --appimage-extract payload >/dev/null 2>&1 ) ||
+        { rm -rf "$new"; die "cannot extract the image"; }
+    payload=$new/squashfs-root/payload
+    [ -d "$payload" ] || { rm -rf "$new"; die "the image has no payload directory"; }
+    patch_elfs "$payload"
+    rm -f "$payload/tools/patchelf"
+    rm -rf "$cache"
+    mv "$payload" "$cache"
+    rm -rf "$new"
+    printf '%s\n' "$stamp" > "$cache/.stamp"
+}
+
+# ------------------------------------------------------------ prefix layout
+# When the image sits in a directory that has bin/ next to it (an extracted
+# cctools tar does), point that directory's sdk/ and darwin/ symlinks at the
+# cache, and add the command symlinks if they are missing, so that it can be
+# used as CCTOOLS_PREFIX wherever the image and cache are.  Also used for
+# "links".
+make_prefix() {
+    p=$1
+    mkdir -p "$p/bin"
+    if [ "$p" = "$dir" ]; then
+        link=../$ima
+    else
+        link=$self
+    fi
+    for t in $targets; do
+        for c in clang clang++ swiftc swift; do
+            [ -e "$p/bin/$t-$c" ] || ln -s "$link" "$p/bin/$t-$c" 2>/dev/null || true
+        done
+    done
+    if [ -n "$CCTOOLS_CACHE" ] || [ "$p" != "$dir" ]; then
+        want=$cache
+    else
+        want=.cctools-cache
+    fi
+    for l in sdk darwin; do
+        if [ "$(readlink "$p/$l" 2>/dev/null)" != "$want/$l" ]; then
+            rm -f "$p/$l" 2>/dev/null || true
+            ln -s "$want/$l" "$p/$l" 2>/dev/null || true
+        fi
+        [ -e "$p/$l" ] ||
+            die "cannot point $p/$l at the cache (read-only prefix?)"
+    done
+}
+
+if ! ready; then
+    lock=$cache.lock
+    n=0
+    while ! mkdir "$lock" 2>/dev/null; do
+        n=$((n+1))
+        [ $n -gt 600 ] && die "timeout waiting for $lock (remove it if stale)"
+        sleep 1
+    done
+    trap 'rmdir "$lock" 2>/dev/null; exit 1' INT TERM HUP
+    if ! ready; then
+        extract
+    fi
+    rmdir "$lock" 2>/dev/null || true
+    trap - INT TERM HUP
+fi
+[ -x "$ldso" ] || die "the cache $cache is incomplete, remove it"
+
+if [ -d "$dir/bin" ]; then
+    make_prefix "$dir"
+fi
+
+# ------------------------------------------------------------- dispatch
+run_clang() {
+    t=$1 bin=$2
+    shift 2
+    case $t in
+        arm64-iphoneos)
+            arch=arm64 triple=arm-apple-darwin11 sdk=iPhoneOS min=-miphoneos-version-min=$IOS_MIN;;
+        arm64-iphonesimulator)
+            arch=arm64 triple=arm-apple-darwin11 sdk=iPhoneSimulator min=-miphonesimulator-version-min=$IOS_MIN;;
+        x86_64-iphonesimulator)
+            arch=x86_64 triple=x86_64-apple-darwin11 sdk=iPhoneSimulator min=-miphonesimulator-version-min=$IOS_MIN;;
+        arm64-appletvos)
+            arch=arm64 triple=arm-apple-darwin11 sdk=AppleTVOS min=-mtvos-version-min=$TVOS_MIN;;
+        arm64-appletvsimulator)
+            arch=arm64 triple=arm-apple-darwin11 sdk=AppleTVSimulator min=-mtvos-simulator-version-min=$TVOS_MIN;;
+        x86_64-appletvsimulator)
+            arch=x86_64 triple=x86_64-apple-darwin11 sdk=AppleTVSimulator min=-mtvos-simulator-version-min=$TVOS_MIN;;
+        arm64-macosx)
+            arch=arm64 triple=arm-apple-darwin11 sdk=MacOSX min=-mmacosx-version-min=$MACOS_MIN;;
+        x86_64-macosx)
+            arch=x86_64 triple=x86_64-apple-darwin11 sdk=MacOSX min=-mmacosx-version-min=$MACOS_MIN;;
+        *) die "unknown target $t (try: $(echo $targets))";;
+    esac
+    # clang 21 normalises the target triple and then looks for a linker named
+    # after it, which does not match <arch>-apple-darwin11-ld; through
+    # COMPILER_PATH it finds the plain ld symlink in the cctools bin.
+    COMPILER_PATH=$cache/cctools/bin
+    export COMPILER_PATH
+    # The versioned SDK directory (Xxx27.3.sdk), not the unversioned symlink:
+    # without -mlinker-version the driver does not pass a SDK version, and
+    # ld64 then infers it from the last number in the -syslibroot path, which
+    # would pick up a number of the cache path instead (and refuse to link).
+    sdk=$(readlink -f "$cache/sdk/$sdk.sdk")
+    exec "$cache/swift/usr/bin/$bin" -target "$triple" \
+         -isysroot "$sdk" -arch "$arch" "$min" \
+         -mlinker-version=$LINKER_VERSION \
+         -Wno-unused-command-line-argument "$@"
+}
+
+run_swift() {
+    t=$1 bin=$2
+    shift 2
+    case $t in
+        arm64-iphoneos)             target=arm64-apple-ios$IOS_MIN            sdk=iPhoneOS;;
+        arm64-iphonesimulator)      target=arm64-apple-ios$IOS_MIN-simulator sdk=iPhoneSimulator;;
+        x86_64-iphonesimulator)     target=x86_64-apple-ios$IOS_MIN-simulator sdk=iPhoneSimulator;;
+        arm64-appletvos)            target=arm64-apple-tvos$TVOS_MIN           sdk=AppleTVOS;;
+        arm64-appletvsimulator)     target=arm64-apple-tvos$TVOS_MIN-simulator sdk=AppleTVSimulator;;
+        x86_64-appletvsimulator)    target=x86_64-apple-tvos$TVOS_MIN-simulator sdk=AppleTVSimulator;;
+        arm64-macosx)               target=arm64-apple-macosx$MACOS_MIN        sdk=MacOSX;;
+        x86_64-macosx)              target=x86_64-apple-macosx$MACOS_MIN       sdk=MacOSX;;
+        *) die "unknown target $t (try: $(echo $targets))";;
+    esac
+    COMPILER_PATH=$cache/cctools/bin
+    export COMPILER_PATH
+    # The versioned SDK directory (Xxx27.3.sdk), not the unversioned symlink:
+    # swift-driver links through clang without -mlinker-version, so clang does
+    # not pass a SDK version and ld64 takes it from the last number in the
+    # -syslibroot path; in the cache path that can be a number that is not a
+    # version and then ld64 refuses to link.
+    sdk=$(readlink -f "$cache/sdk/$sdk.sdk")
+    exec "$cache/swift/usr/bin/$bin" -target "$target" \
+         -sdk "$sdk" -resource-dir "$cache/swift/usr/lib/swift" "$@"
+}
+
+run_target() {
+    t=$1 bin=$2
+    shift 2
+    case $bin in
+        swift|swiftc) run_swift "$t" "$bin" "$@";;
+        *) run_clang "$t" "$bin" "$@";;
+    esac
+}
+
+# Invoked through a symlink (bin/<target>-clang in an extracted cctools tar,
+# or a name we made with "links"): the link name says what to run.
+case $name in
+    *-clang)   run_clang "${name%-clang}" clang "$@";;
+    *-clang++) run_clang "${name%-clang++}" clang++ "$@";;
+    *-swiftc)  run_swift "${name%-swiftc}" swiftc "$@";;
+    *-swift)   run_swift "${name%-swift}" swift "$@";;
+    *-apple-darwin11-*) exec "$cache/cctools/bin/$name" "$@";;
+    ld) exec "$cache/cctools/bin/ld" "$@";;
+esac
+
+# Called as the AppImage itself: the first argument selects what to do.
+[ $# -gt 0 ] || usage
+cmd=$1
+shift
+case $cmd in
+    clang|clang++|swift|swiftc)
+        [ $# -ge 1 ] || usage
+        t=$1
+        shift
+        run_target "$t" "$cmd" "$@";;
+    tool|ld)
+        [ $# -ge 1 ] || usage
+        if [ "$cmd" = ld ]; then t=ld; else t=$1; shift; fi
+        exec "$cache/cctools/bin/$t" "$@";;
+    targets)
+        echo $targets;;
+    extract)
+        echo "$cache";;
+    env)
+        echo "CCTOOLS_CACHE=$cache"
+        echo "CCTOOLS_CACHE_LD=$ldso"
+        echo "CCTOOLS_SDK=$cache/sdk"
+        echo "CCTOOLS_DARWIN=$cache/darwin";;
+    links)
+        [ $# -ge 1 ] || usage
+        mkdir -p "$1/bin"
+        make_prefix "$1"
+        echo "$1";;
+    -h|--help|help)
+        usage;;
+    *-apple-darwin11-*)
+        exec "$cache/cctools/bin/$cmd" "$@";;
+    *)
+        die "unknown command $cmd (see --help)";;
+esac
