@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=cctools
+Comment=Cross toolchain for Apple platforms
+Exec=AppRun help
+Icon=cctools
+Type=Application
+Categories=Development;
