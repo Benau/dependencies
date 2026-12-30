@@ -58,12 +58,12 @@ jobs:
               cp -R "$dev/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$p" cctools/swift/
           done
           cp -R "$dev/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang"/*/lib/darwin cctools/
-          tar -I 'zstd -19 -T0' -cf sdk.tar.zst cctools
+          tar -cf sdk.tar cctools
       - name: Upload SDK
         uses: actions/upload-artifact@v4
         with:
           name: sdk
-          path: sdk.tar.zst
+          path: sdk.tar
           compression-level: 0
 
   build:
@@ -87,7 +87,7 @@ jobs:
           path: sdk
       - name: Extract SDK
         run: |
-          tar -I zstd -xf sdk/sdk.tar.zst
+          tar -xf sdk/sdk.tar
           ls cctools
       - name: Download Swift
         run: |
