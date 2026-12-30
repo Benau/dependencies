@@ -93,12 +93,12 @@ jobs:
         run: |
           . /etc/os-release
           case $VERSION_ID in
-              26.*) plat=ubuntu2604;;
-              24.*) plat=ubuntu2404;;
+              26.*) plat=ubuntu2604; suffix=ubuntu26.04;;
+              24.*) plat=ubuntu2404; suffix=ubuntu24.04;;
               *) echo "unsupported Ubuntu $VERSION_ID" >&2; exit 1;;
           esac
           base=https://download.swift.org/swift-$SWIFT_VERSION-release
-          url=$base/$plat/swift-$SWIFT_VERSION-RELEASE/swift-$SWIFT_VERSION-RELEASE-$plat.tar.gz
+          url=$base/$plat/swift-$SWIFT_VERSION-RELEASE/swift-$SWIFT_VERSION-RELEASE-$suffix.tar.gz
           mkdir -p "$SWIFT"
           curl -fL --retry 5 -o swift.tar.gz "$url"
           tar xf swift.tar.gz -C "$SWIFT" --strip-components=1
