@@ -34,7 +34,8 @@ jobs:
           do
             cd $dir
             timestamp=$(git log --date=local --pretty=format:"%cd" --date=format:'%Y%m%d%H%M.%S' . | head -1)
-            find . -exec touch -t $timestamp {} +
+            # MoltenVK has symlinks to directories that only fetchDependencies creates
+            find . -exec touch -t $timestamp {} + || true
             cd ..
           done
       - id: sysroot
@@ -53,10 +54,14 @@ jobs:
           echo "static=ON" >> $GITHUB_ENV
       - name: Download cctools
         run: |
-          cd /opt
-          wget https://github.com/supertuxkart/dependencies/releases/download/cctools/cctools-14.1-os13+.tar.xz
-          tar xf cctools-14.1-os13+.tar.xz
-          rm cctools-14.1-os13+.tar.xz
+          wget https://github.com/${{ github.repository_owner }}/dependencies/releases/download/cctools/cctools-27.3.tar.xz
+          if [ -w /opt ]; then
+            tar xf cctools-27.3.tar.xz -C /opt
+          else
+            sudo tar xf cctools-27.3.tar.xz -C /opt
+            sudo chown -R $(id -u):$(id -g) /opt/cctools
+          fi
+          rm cctools-27.3.tar.xz
 
       - name: Build zlib
         run: |
@@ -347,16 +352,88 @@ jobs:
           fi
           cp -ra ../libshaderc/include/shaderc $HOME/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }}/include
 
+      - name: Build SDL2
+        run: |
+          cd src/sdl2
+          # The Xcode project builds the iOS/tvOS Bluetooth controller code
+          # (hid.m) but not the HIDAPI joystick drivers
+          if [ ${{ matrix.platform }} = "MacOSX" ]; then
+            sdl_hidapi="-DSDL_HIDAPI=OFF"
+          else
+            sdl_hidapi="-DSDL_HIDAPI=ON -DSDL_HIDAPI_JOYSTICK=OFF"
+          fi
+          mkdir build
+          cd build
+          cmake .. -DCCTOOLS_PREFIX=/opt/cctools -DCCTOOLS_PLATFORM=${{ matrix.platform }} -DCCTOOLS_ARCH=${{ matrix.arch }} \
+          -DCMAKE_TOOLCHAIN_FILE=../../../cmake/Toolchain-cctools-apple.cmake \
+          -DCMAKE_INSTALL_PREFIX=$HOME/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }} \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DSDL_SHARED=${{ env.shared }} -DSDL_STATIC=${{ env.static }} \
+          -DSDL_TEST=OFF -DSDL_TESTS=OFF -DSDL_OFFSCREEN=OFF -DSDL_DISKAUDIO=OFF \
+          $sdl_hidapi
+          make -j5
+          out=$HOME/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }}
+          if [ ${{ matrix.platform }} = "MacOSX" ]; then
+            cp -a libSDL2-2.0.0.dylib $out/lib/libSDL2.dylib
+            /opt/cctools/bin/x86_64-apple-darwin11-install_name_tool -id @rpath/libSDL2.dylib $out/lib/libSDL2.dylib
+          else
+            # The Xcode iOS/tvOS static library also contains SDL_uikit_main.c
+            # (main), which CMake puts into the separate SDL2main library
+            /opt/cctools/bin/libtool -static -o $out/lib/libSDL2.a libSDL2.a libSDL2main.a
+          fi
+          cp -rp ../include $out/include/SDL2
+
+      - name: Build MoltenVK
+        run: |
+          cd src/moltenvk
+          patch -p1 <../../patches/moltenvk-cmake.patch
+          mkdir build
+          cd build
+          cmake .. -DCCTOOLS_PREFIX=/opt/cctools -DCCTOOLS_PLATFORM=${{ matrix.platform }} -DCCTOOLS_ARCH=${{ matrix.arch }} \
+          -DCMAKE_TOOLCHAIN_FILE=../../../cmake/Toolchain-cctools-apple.cmake \
+          -DCMAKE_INSTALL_PREFIX=$HOME/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }} \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_SHARED_LIBS=${{ env.shared }} \
+          -DMVK_EXCLUDE_SPIRV_TOOLS=ON -DCPM_SOURCE_CACHE=$HOME/cpm-cache \
+          -DCMAKE_CXX_VISIBILITY_PRESET=hidden -DCMAKE_C_VISIBILITY_PRESET=hidden \
+          -DCMAKE_OBJCXX_VISIBILITY_PRESET=hidden -DCMAKE_OBJC_VISIBILITY_PRESET=hidden \
+          -DCMAKE_VISIBILITY_INLINES_HIDDEN=ON
+          make -j5
+          out=$HOME/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }}
+          if [ ${{ matrix.platform }} = "MacOSX" ]; then
+            cp -a MoltenVK/libMoltenVK.1.4.3.dylib $out/lib/libMoltenVK.dylib
+            /opt/cctools/bin/x86_64-apple-darwin11-install_name_tool -id @rpath/libMoltenVK.dylib $out/lib/libMoltenVK.dylib
+          else
+            # The Xcode project prelinks its static MoltenVK library into a single
+            # object. Without this the linker drops the Objective-C categories,
+            # e.g. CAMetalLayer+MoltenVK.mm (-[CAMetalLayer naturalDrawableSizeMVK]),
+            # and the app crashes in MVKSurface::getNaturalExtent.
+            if [ ${{ matrix.arch }} = "arm64" ]; then
+              ld_arch=arm
+            else
+              ld_arch=${{ matrix.arch }}
+            fi
+            /opt/cctools/bin/${ld_arch}-apple-darwin11-ld -r -arch ${{ matrix.arch }} -all_load -o prelink.o \
+              MoltenVK/libMoltenVK.a \
+              MoltenVKShaderConverter/MoltenVKShaderConverter/libMoltenVK_ShaderConverter.a \
+              Common/libMoltenVK_Common.a \
+              _deps/spirv-cross-build/libspirv-cross-core.a \
+              _deps/spirv-cross-build/libspirv-cross-reflect.a \
+              _deps/spirv-cross-build/libspirv-cross-glsl.a \
+              _deps/spirv-cross-build/libspirv-cross-msl.a
+            /opt/cctools/bin/libtool -static -o $out/lib/libMoltenVK.a prelink.o
+          fi
+          mkdir -p $out/include/MoltenVK
+          cp -p ../MoltenVK/MoltenVK/API/*.h $out/include/MoltenVK
+          cp -rp $HOME/cpm-cache/vulkan-headers/*/Vulkan-Headers/include/vulkan $out/include/
+          cp -rp $HOME/cpm-cache/vulkan-headers/*/Vulkan-Headers/include/vk_video $out/include/
+
       - name: Prepare upload
         run: |
           mv $HOME/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }} .
           rm -rf dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }}/share
           mkdir build
           tar -cJf build/dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }}.tar.xz dependencies-${{ steps.sysroot.outputs.lowercase }}-${{ matrix.arch }}
-      - name: Copy SDL2
-        if: ${{ matrix.platform == 'iPhoneSimulator' && matrix.arch == 'arm64' }}
-        run: |
-          tar -cJf build/sdl.tar.xz src/sdl2
       - name: Upload dependencies
         uses: actions/upload-artifact@v4
         with:
@@ -366,7 +443,7 @@ jobs:
   packaging:
     name: Packaging dependencies
     needs: build
-    runs-on: xcode-27
+    runs-on: ubuntu-latest
     steps:
       - name: Configure packaging name for git master branch
         if: ${{ github.ref == 'refs/heads/master' }}
@@ -376,10 +453,6 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         run: |
           echo "release_name=`basename $GITHUB_REF`" >> $GITHUB_ENV
-      - name: Exit otherwise
-        if: ${{ !(github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) ||
-            github.repository_owner != 'supertuxkart' }}
-        run: exit 1
       - name: Check for prerelease
         if: ${{ github.ref == 'refs/heads/master' || contains(github.ref, 'rc') || contains(github.ref, 'beta') }}
         run: |
@@ -388,6 +461,16 @@ jobs:
         if: ${{ github.ref != 'refs/heads/master' && !contains(github.ref, 'rc') && !contains(github.ref, 'beta') }}
         run: |
           echo "release_pre=false" >> $GITHUB_ENV
+      - name: Download cctools
+        run: |
+          wget https://github.com/${{ github.repository_owner }}/dependencies/releases/download/cctools/cctools-27.3.tar.xz
+          if [ -w /opt ]; then
+            tar xf cctools-27.3.tar.xz -C /opt
+          else
+            sudo tar xf cctools-27.3.tar.xz -C /opt
+            sudo chown -R $(id -u):$(id -g) /opt/cctools
+          fi
+          rm cctools-27.3.tar.xz
       - name: Download dependencies
         uses: actions/download-artifact@v4
         with:
@@ -396,6 +479,7 @@ jobs:
           merge-multiple: true
       - name: lipo -create libraries
         run: |
+          lipo=/opt/cctools/bin/x86_64-apple-darwin11-lipo
           tar xf build/dependencies-iphoneos-arm64.tar.xz
           tar xf build/dependencies-iphonesimulator-x86_64.tar.xz
           tar xf build/dependencies-iphonesimulator-arm64.tar.xz
@@ -413,7 +497,7 @@ jobs:
                 cp -a ../../dependencies-macosx-x86_64/lib/$file .
                 continue
             fi
-            lipo -create ../../dependencies-macosx-x86_64/lib/$file ../../dependencies-macosx-arm64/lib/$file -output $file
+            $lipo -create ../../dependencies-macosx-x86_64/lib/$file ../../dependencies-macosx-arm64/lib/$file -output $file
           done
           cd ../..
           for simulator in iphonesimulator appletvsimulator; do
@@ -422,50 +506,13 @@ jobs:
             cd dependencies-$simulator/lib
             for f in ../../dependencies-$simulator-x86_64/lib/*.a; do
               file=$(basename $f)
-              lipo -create ../../dependencies-$simulator-x86_64/lib/$file ../../dependencies-$simulator-arm64/lib/$file -output $file
+              $lipo -create ../../dependencies-$simulator-x86_64/lib/$file ../../dependencies-$simulator-arm64/lib/$file -output $file
             done
             cd ../..
           done
           # Only single arch for iphoneos and appletvos
           mv dependencies-iphoneos-arm64 dependencies-iphoneos
           mv dependencies-appletvos-arm64 dependencies-appletvos
-      - name: Build SDL2
-        run: |
-          tar xf build/sdl.tar.xz
-          cd src/sdl2/Xcode/SDL
-          sed -i '' 's/MACOSX_DEPLOYMENT_TARGET = 10.11;/MACOSX_DEPLOYMENT_TARGET = 12.0;/g' SDL.xcodeproj/project.pbxproj
-          sed -i '' 's/IPHONEOS_DEPLOYMENT_TARGET = 9.0;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g' SDL.xcodeproj/project.pbxproj
-          sed -i '' 's/TVOS_DEPLOYMENT_TARGET = 9.0;/TVOS_DEPLOYMENT_TARGET = 15.0;/g' SDL.xcodeproj/project.pbxproj
-          xcodebuild -project SDL.xcodeproj -target "Shared Library" -configuration Release -sdk macosx CONFIGURATION_BUILD_DIR=./build-macosx
-          cp -a build-macosx/libSDL2.dylib ../../../../dependencies-macosx/lib
-          cp -rp ../../include ../../../../dependencies-macosx/include/SDL2
-          xcodebuild -project SDL.xcodeproj -target "Static Library-iOS" -configuration Release -sdk iphoneos CONFIGURATION_BUILD_DIR=./build-iphoneos OTHER_CFLAGS="-fno-objc-msgsend-selector-stubs -Wno-unused-command-line-argument"
-          cp build-iphoneos/libSDL2.a ../../../../dependencies-iphoneos/lib
-          cp -rp ../../include ../../../../dependencies-iphoneos/include/SDL2
-          xcodebuild -project SDL.xcodeproj -target "Static Library-iOS" -configuration Release -sdk iphonesimulator CONFIGURATION_BUILD_DIR=./build-iphonesimulator OTHER_CFLAGS="-fno-objc-msgsend-selector-stubs -Wno-unused-command-line-argument"
-          cp build-iphonesimulator/libSDL2.a ../../../../dependencies-iphonesimulator/lib
-          cp -rp ../../include ../../../../dependencies-iphonesimulator/include/SDL2
-          xcodebuild -project SDL.xcodeproj -target "Static Library-tvOS" -configuration Release -sdk appletvos CONFIGURATION_BUILD_DIR=./build-appletvos OTHER_CFLAGS="-fno-objc-msgsend-selector-stubs -Wno-unused-command-line-argument"
-          cp build-appletvos/libSDL2.a ../../../../dependencies-appletvos/lib
-          cp -rp ../../include ../../../../dependencies-appletvos/include/SDL2
-          xcodebuild -project SDL.xcodeproj -target "Static Library-tvOS" -configuration Release -sdk appletvsimulator CONFIGURATION_BUILD_DIR=./build-appletvsimulator OTHER_CFLAGS="-fno-objc-msgsend-selector-stubs -Wno-unused-command-line-argument"
-          cp build-appletvsimulator/libSDL2.a ../../../../dependencies-appletvsimulator/lib
-          cp -rp ../../include ../../../../dependencies-appletvsimulator/include/SDL2
-      - name: Add MoltenVK
-        run: |
-          wget https://github.com/Benau/dependencies/releases/download/moltenvk/moltenvk-rt-official.tar.xz
-          mkdir moltenvk
-          tar xf moltenvk-rt-official.tar.xz -C moltenvk
-          for platform in macosx iphoneos iphonesimulator appletvos appletvsimulator; do
-            cp -rp moltenvk/include/MoltenVK dependencies-$platform/include
-            cp -rp moltenvk/include/vk_video dependencies-$platform/include
-            cp -rp moltenvk/include/vulkan dependencies-$platform/include
-          done
-          cp moltenvk/dynamic/dylib/macOS/libMoltenVK.dylib dependencies-macosx/lib
-          cp moltenvk/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a dependencies-iphoneos/lib
-          cp moltenvk/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a dependencies-iphonesimulator/lib
-          cp moltenvk/static/MoltenVK.xcframework/tvos-arm64_arm64e/libMoltenVK.a dependencies-appletvos/lib
-          cp moltenvk/static/MoltenVK.xcframework/tvos-arm64_x86_64-simulator/libMoltenVK.a dependencies-appletvsimulator/lib
       - name: Archive
         run: |
           tar -cJf dependencies-macosx.tar.xz dependencies-macosx
@@ -474,6 +521,8 @@ jobs:
           tar -cJf dependencies-appletvos.tar.xz dependencies-appletvos
           tar -cJf dependencies-appletvsimulator.tar.xz dependencies-appletvsimulator
       - name: Upload Apple dependencies
+        if: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) &&
+            github.repository_owner == 'supertuxkart' }}
         uses: ncipollo/release-action@v1.11.2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
