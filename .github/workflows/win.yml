@@ -425,7 +425,7 @@ jobs:
           _toolchain_file=../../../cmake/Toolchain-llvm-mingw.cmake
 
           cmake .. -DLLVM_ARCH=${{ matrix.arch }} -DLLVM_PREFIX=$HOME/llvm-mingw \
-          -DCMAKE_TOOLCHAIN_FILE=${_toolchain_file} \
+          -DCMAKE_TOOLCHAIN_FILE=${_toolchain_file} -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
           -DCMAKE_INSTALL_PREFIX=$HOME/dependencies-win-${{ matrix.arch }}
           make -j4
 
