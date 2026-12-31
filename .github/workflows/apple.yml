@@ -521,8 +521,7 @@ jobs:
           tar -cJf dependencies-appletvos.tar.xz dependencies-appletvos
           tar -cJf dependencies-appletvsimulator.tar.xz dependencies-appletvsimulator
       - name: Upload Apple dependencies
-        if: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) &&
-            github.repository_owner == 'supertuxkart' }}
+        if: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ncipollo/release-action@v1.11.2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
