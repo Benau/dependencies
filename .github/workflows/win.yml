@@ -522,6 +522,54 @@ jobs:
           cp libshaderc/libshaderc_shared.lib $HOME/dependencies-win-${{ matrix.arch }}/lib
           cp -ra ../libshaderc/include/shaderc $HOME/dependencies-win-${{ matrix.arch }}/include
 
+      - name: Build Mesa Dozen (Vulkan on Direct3D 12)
+        if: ${{ matrix.arch == 'aarch64' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslang-tools flex bison ninja-build
+          pip install --break-system-packages meson mako pyyaml packaging
+          ROOT=$PWD
+          OUT=$HOME/dependencies-win-aarch64
+          LLVM=$HOME/llvm-mingw
+          WORK=$HOME/dozen
+          mkdir -p $WORK $OUT/bin
+          MESA=$(pwd)/src/mesa
+          sed -i 's/defined(__MINGW32__) \&\& !defined(_UCRT)/defined(__MINGW32__) \&\& !defined(_UCRT) \&\& !defined(__aarch64__)/' \
+            $MESA/src/compiler/spirv/vtn_private.h
+          cd $WORK
+
+          # Driver
+          cat > cross.txt <<EOT
+          [binaries]
+          c = '$LLVM/bin/aarch64-w64-mingw32-clang'
+          cpp = '$LLVM/bin/aarch64-w64-mingw32-clang++'
+          ar = '$LLVM/bin/aarch64-w64-mingw32-ar'
+          strip = '$LLVM/bin/aarch64-w64-mingw32-strip'
+          windres = '$LLVM/bin/aarch64-w64-mingw32-windres'
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOT
+          meson setup build-mesa $MESA --cross-file cross.txt --buildtype=debugoptimized \
+            -Dvulkan-drivers=microsoft-experimental -Dgallium-drivers= \
+            -Dplatforms=windows -Dmin-windows-version=7 -Dopengl=false -Degl=disabled \
+            -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzlib=disabled \
+            -Dzstd=disabled -Dc_link_args='-static -Wl,-pdb=' \
+            -Dcpp_link_args='-static -Wl,-pdb='
+          ninja -C build-mesa
+          cp build-mesa/src/microsoft/vulkan/vulkan_dzn.dll $OUT/bin
+          cp build-mesa/src/microsoft/vulkan/vulkan_dzn.pdb $OUT/bin
+
+          # DXIL validator, required by Dozen and only shipped by Microsoft
+          wget -O dxc.zip https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip
+          echo "c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113  dxc.zip" | sha256sum -c
+          # the zip uses backslash separators, unzip warns and returns 1
+          unzip -o dxc.zip -d dxc || [ $? -eq 1 ]
+          cp "$(find dxc -path '*arm64*dxil.dll' | head -1)" $OUT/bin/dxil.dll
+          cp "$(find dxc -name 'LICENSE-MS.txt' | head -1)" $OUT/bin/dxil-LICENSE.txt
+
       - name: Archive
         run: |
           FOLDER=$(pwd)
